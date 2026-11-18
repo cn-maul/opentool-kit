@@ -10,6 +10,7 @@ package govdoc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,10 +24,15 @@ import (
 	"github.com/cn-maul/opentool-kit/tools/govdoc/engine/pipeline"
 
 	"github.com/cn-maul/OpenTools/pkg/tool"
+	"github.com/cn-maul/OpenTools/pkg/tool/host"
+	"github.com/cn-maul/OpenTools/pkg/tool/pluginproto"
 )
 
 // version is the plugin version shown in the tool's title bar.
-const version = "1.0.0"
+const version = "1.1.0"
+
+// apiKeySecret is this tool's key in the host keystore.
+const apiKeySecret = "llm.api_key"
 
 // maxInputBytes bounds the uploaded document. 公文 are text documents; the
 // engine's own HTTP server uses the same 32MiB ceiling.
@@ -66,6 +72,7 @@ func buildDefinition() tool.Definition {
 		Keywords: []string{"公文", "排版", "格式", "docx", "word", "国标", "GB/T 9704", "错别字", "段落", "章节"},
 		Version:  version,
 		Effects:  []tool.Effect{tool.EffectReadFiles, tool.EffectWriteFiles, tool.EffectNetwork, tool.EffectSecrets},
+		Requires: []string{pluginproto.CapabilitySecrets},
 		Input: tool.Object(map[string]*tool.Schema{
 			"source": tool.String("源文档", "要重排的 .docx / .txt / .md 文件路径。").
 				WithWidget("file", "选择一份文档").
@@ -90,9 +97,13 @@ func buildDefinition() tool.Definition {
 				}),
 			"endpoint": tool.String("接口地址", "OpenAI 兼容接口地址，例如 https://api.deepseek.com/v1。").
 				WithWidget("", "https://api.deepseek.com/v1"),
-			"api_key": tool.String("API Key", "只用于本次调用，不会写入任何文件。").
+			"api_key": tool.String("API Key", "只在本次调用中使用；勾选下方「记住 API Key」后才写入系统加密的本地密钥库。").
 				WithWidget("", "sk-…").
 				WithSecret(),
+			"remember_key": tool.Boolean(
+				"记住 API Key",
+				"勾选后密钥存入系统加密的本地密钥库（Windows 用当前用户绑定的 DPAPI），下次自动填入；不勾选则只在本次调用中使用。",
+			).WithDefault(false),
 			"model": tool.String("模型", "模型名称，例如 deepseek-chat。").
 				WithWidget("", "deepseek-chat"),
 			"protocol": tool.Select(
@@ -119,7 +130,7 @@ func buildDefinition() tool.Definition {
 				"超时秒数",
 				"单次模型调用的超时。长文档建议 180 秒以上。",
 			).WithMin(30).WithMax(600).WithDefault(120),
-		}, "source", "endpoint", "api_key", "model"),
+		}, "source", "endpoint", "model"),
 	}
 }
 
@@ -134,11 +145,35 @@ func (Tool) Run(ctx context.Context, input tool.Input, env tool.Environment, rep
 		Model          string  `json:"model"`
 		Protocol       string  `json:"protocol"`
 		AllowEdits     bool    `json:"allow_edits"`
+		RememberKey    bool    `json:"remember_key"`
 		Hint           string  `json:"hint"`
 		TimeoutSeconds float64 `json:"timeout_seconds"`
 	}
 	if err := input.Decode(&params); err != nil {
 		return tool.Result{}, err
+	}
+
+	// The key lives in the host keystore only when the user asks for it.
+	// Without a host (a standalone rpc test) every call still works from the
+	// value typed into the form.
+	if secrets, err := host.OpenSecrets(env); err == nil {
+		if params.APIKey != "" && params.RememberKey {
+			if err := secrets.Set(ctx, apiKeySecret, params.APIKey); err != nil {
+				report.Log("warn", "API Key 未能存入密钥库，本次仍会使用："+err.Error())
+			}
+		} else if params.APIKey == "" {
+			if stored, err := secrets.Get(ctx, apiKeySecret); err == nil && stored != "" {
+				params.APIKey = stored
+				report.Log("info", "已从本地密钥库读取 API Key")
+			}
+		}
+	} else if errors.Is(err, host.ErrNoHost) || strings.Contains(err.Error(), "unavailable") {
+		// Standalone execution keeps the previous behavior.
+	} else {
+		report.Log("warn", "读取密钥库失败，继续使用表单里的值："+err.Error())
+	}
+	if strings.TrimSpace(params.APIKey) == "" {
+		return tool.Result{}, errors.New("请填写 API Key，或先勾选「记住 API Key」保存一次")
 	}
 
 	for _, section := range []tool.Section{

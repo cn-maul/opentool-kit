@@ -12,8 +12,18 @@ tools/plugins.json       插件清单：源目录名、产物名、作者、主�
 publish-store.ps1        编译全部插件 → 打包 ZIP → 生成 catalog.json → 可选上传 Gitee
 ```
 
-工具只依赖框架的 `pkg/tool` 与 `pkg/tool/pluginproto`，不导入宿主的
-`internal/*`，因此可以单独构建、单独发布，也可以被任意 OpenTools 宿主安装。
+工具只依赖框架的 `pkg/tool`、`pkg/tool/pluginproto` 与
+`pkg/tool/host`，不导入宿主的 `internal/*`，因此可以单独构建、单独发布，
+也可以被任意 OpenTools 宿主安装。
+
+## 开发文档
+
+- [工具开发指南](https://github.com/cn-maul/OpenTools/blob/main/docs/plugin-development.md)
+  —— 最小工具、Schema、结果布局、宿主服务、本地自测与发布清单；
+- [插件架构与协议](https://github.com/cn-maul/OpenTools/blob/main/docs/plugin-architecture.md)
+  —— 分层边界、JSON-RPC 时序、能力协商、取消与安装事务。
+
+两份文档都以框架源码为准；本仓库只负责工具实现与打包。
 
 ## 依赖框架
 
@@ -54,6 +64,10 @@ $env:OPENTOOLS_GITEE_TOKEN = "<token>"
 标签页而不是纵向堆叠；不声明则保持默认堆叠布局。图标用
 `Icon: "svg:<path>|<path>"` 自带，宿主不做任何工具映射。
 
+需要密钥、原生对话框或提权时，在 `Requires` 中声明对应能力，并用
+`pkg/tool/host` 的类型化封装调用；不要自己实现 UAC 或密钥存储。完整示例
+见开发指南的「宿主服务」一节。
+
 ## 现有工具
 
 | 工具 ID | 名称 | 版本 | 分类 |
@@ -63,4 +77,4 @@ $env:OPENTOOLS_GITEE_TOKEN = "<token>"
 | `system.inventory` | 系统配置 | 1.3.0 | 系统工具 |
 | `hardware.printers` | 打印机检测 | 1.2.0 | 系统工具 |
 | `system.crash-diagnostics` | 蓝屏与重启诊断 | 1.0.0 | 系统工具 |
-| `document.govdoc-format` | 公文排版 | 1.0.0 | 文档工具 |
+| `document.govdoc-format` | 公文排版 | 1.1.0 | 文档工具 |
