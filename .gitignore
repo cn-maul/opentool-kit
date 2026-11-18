@@ -1,0 +1,7 @@
+build/
+store/
+*.exe
+*.db
+*.db-shm
+*.db-wal
+*.log
