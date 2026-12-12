@@ -2,7 +2,7 @@
 package main
 
 import (
-	"github.com/cn-maul/OpenTools/pkg/tool/pluginproto"
+	"github.com/cn-maul/OpenTools/sdk/tool/pluginproto"
 	"github.com/cn-maul/opentool-kit/tools/networkconfig"
 )
 

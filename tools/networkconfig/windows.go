@@ -15,7 +15,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"github.com/cn-maul/OpenTools/pkg/tool"
+	"github.com/cn-maul/OpenTools/sdk/tool"
 )
 
 func runPowerShell(ctx context.Context, script string) ([]byte, error) {
@@ -157,7 +157,7 @@ func runElevatedAction(ctx context.Context, input map[string]any, report tool.Re
 		return errors.New("管理员脚本没有返回结果")
 	}
 	var result elevatedResult
-	if err := json.Unmarshal(resultData, &result); err != nil {
+	if err := decodeJSON(resultData, &result); err != nil {
 		return fmt.Errorf("解析管理员操作结果失败：%w", err)
 	}
 	if !result.OK {
@@ -221,6 +221,8 @@ try {
 } catch {
     $output.error = $_.Exception.Message
 }
-$output | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $OutputPath -Encoding UTF8
+$json = $output | ConvertTo-Json -Depth 5
+# Set-Content -Encoding UTF8 would add a byte order mark that JSON readers reject.
+[System.IO.File]::WriteAllText($OutputPath, $json, (New-Object System.Text.UTF8Encoding $false))
 if (-not $output.ok) { exit 1 }
 `

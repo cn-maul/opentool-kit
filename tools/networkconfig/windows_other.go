@@ -6,7 +6,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/cn-maul/OpenTools/pkg/tool"
+	"github.com/cn-maul/OpenTools/sdk/tool"
 )
 
 func readSnapshot(context.Context) (snapshot, error) {

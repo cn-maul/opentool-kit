@@ -16,6 +16,7 @@ type snapshot struct {
 	Network       []networkInfo   `json:"network"`
 	Security      securityInfo    `json:"security"`
 	Battery       batteryInfo     `json:"battery"`
+	Power         powerInfo       `json:"power"`
 }
 
 type computerInfo struct {
@@ -44,13 +45,15 @@ type boardInfo struct {
 	Manufacturer string `json:"manufacturer"`
 	Product      string `json:"product"`
 	Version      string `json:"version"`
+	SerialNumber string `json:"serialNumber"`
 }
 
 type firmwareInfo struct {
-	Vendor      string `json:"vendor"`
-	Version     string `json:"version"`
-	ReleaseDate string `json:"releaseDate"`
-	BootMode    string `json:"bootMode"`
+	Vendor       string `json:"vendor"`
+	Version      string `json:"version"`
+	ReleaseDate  string `json:"releaseDate"`
+	BootMode     string `json:"bootMode"`
+	SerialNumber string `json:"serialNumber"`
 }
 
 type cpuInfo struct {
@@ -61,41 +64,58 @@ type cpuInfo struct {
 	LogicalProcessors int    `json:"logicalProcessors"`
 	MaxClockMHz       int    `json:"maxClockMHz"`
 	CurrentClockMHz   int    `json:"currentClockMHz"`
-	LoadPercent       int    `json:"loadPercent"`
+	Socket            string `json:"socket"`
+	L2CacheKB         int    `json:"l2CacheKB"`
+	L3CacheKB         int    `json:"l3CacheKB"`
+	VoltageTenths     int    `json:"voltageTenths"`
+	Virtualization    string `json:"virtualization"`
 }
 
 type memoryInfo struct {
 	TotalBytes     int64          `json:"totalBytes"`
 	AvailableBytes int64          `json:"availableBytes"`
+	SlotsTotal     int            `json:"slotsTotal"`
+	SlotsUsed      int            `json:"slotsUsed"`
+	Type           string         `json:"type"`
+	SpeedMHz       int            `json:"speedMHz"`
 	Modules        []memoryModule `json:"modules"`
 }
 
 type memoryModule struct {
-	Slot         string `json:"slot"`
-	Manufacturer string `json:"manufacturer"`
-	PartNumber   string `json:"partNumber"`
-	Capacity     int64  `json:"capacityBytes"`
-	SpeedMHz     int    `json:"speedMHz"`
-	FormFactor   int    `json:"formFactor"`
-	MemoryType   int    `json:"memoryType"`
+	Slot          string `json:"slot"`
+	Index         int    `json:"index"`
+	Manufacturer  string `json:"manufacturer"`
+	PartNumber    string `json:"partNumber"`
+	Capacity      int64  `json:"capacityBytes"`
+	SpeedMHz      int    `json:"speedMHz"`
+	ConfiguredMHz int    `json:"configuredMHz"`
+	Type          string `json:"type"`
+	FormFactor    string `json:"formFactor"`
 }
 
 type graphicsInfo struct {
 	Name          string `json:"name"`
 	Vendor        string `json:"vendor"`
+	Kind          string `json:"kind"`
 	DriverVersion string `json:"driverVersion"`
 	DriverDate    string `json:"driverDate"`
 	MemoryBytes   int64  `json:"memoryBytes"`
 	Status        string `json:"status"`
+	Resolution    string `json:"resolution"`
 }
 
 type diskInfo struct {
-	Model     string `json:"model"`
-	SizeBytes int64  `json:"sizeBytes"`
-	BusType   string `json:"busType"`
-	MediaType string `json:"mediaType"`
-	Health    string `json:"health"`
-	Firmware  string `json:"firmware"`
+	Model         string `json:"model"`
+	SizeBytes     int64  `json:"sizeBytes"`
+	BusType       string `json:"busType"`
+	MediaType     string `json:"mediaType"`
+	Health        string `json:"health"`
+	Firmware      string `json:"firmware"`
+	Usage         string `json:"usage"`
+	PowerOnHours  int    `json:"powerOnHours"`
+	WearPercent   int    `json:"wearPercent"`
+	HealthPercent int    `json:"healthPercent"`
+	Temperature   int    `json:"temperature"`
 }
 
 type volumeInfo struct {
@@ -114,8 +134,10 @@ type networkInfo struct {
 	LinkSpeed   string   `json:"linkSpeed"`
 	MACAddress  string   `json:"macAddress"`
 	IPv4        []string `json:"ipv4"`
+	IPv6        []string `json:"ipv6"`
 	Gateways    []string `json:"gateways"`
 	DNS         []string `json:"dns"`
+	Physical    bool     `json:"physical"`
 }
 
 type securityInfo struct {
@@ -124,17 +146,29 @@ type securityInfo struct {
 	TPMVersion       string `json:"tpmVersion"`
 	Defender         string `json:"defender"`
 	DefenderRealtime string `json:"defenderRealtime"`
+	DefenderEngine   string `json:"defenderEngine"`
+	SignatureVersion string `json:"signatureVersion"`
+	SignatureUpdated string `json:"signatureUpdated"`
+	LastScan         string `json:"lastScan"`
 	Firewall         string `json:"firewall"`
 	BitLocker        string `json:"bitLocker"`
 	Virtualization   string `json:"virtualization"`
+	UserControl      string `json:"userControl"`
 }
 
 type batteryInfo struct {
-	Present        bool   `json:"present"`
-	Name           string `json:"name"`
-	ChargePercent  int    `json:"chargePercent"`
-	Status         string `json:"status"`
-	RuntimeMinutes int    `json:"runtimeMinutes"`
+	Present       bool   `json:"present"`
+	Name          string `json:"name"`
+	ChargePercent int    `json:"chargePercent"`
+	Status        string `json:"status"`
+	PowerSource   string `json:"powerSource"`
+	DesignVoltage int    `json:"designVoltage"`
+}
+
+type powerInfo struct {
+	Scheme         string `json:"scheme"`
+	DisplayTimeout int64  `json:"displayTimeout"`
+	SleepTimeout   int64  `json:"sleepTimeout"`
 }
 
 // mergeSnapshot merges one streamed section into the report aggregate.
@@ -178,8 +212,11 @@ func mergeSnapshot(dst *snapshot, src snapshot) error {
 		dst.Security = src.Security
 	}
 	if src.Battery.Present || src.Battery.Name != "" || src.Battery.Status != "" ||
-		src.Battery.ChargePercent != 0 || src.Battery.RuntimeMinutes != 0 {
+		src.Battery.ChargePercent != 0 || src.Battery.PowerSource != "" {
 		dst.Battery = src.Battery
+	}
+	if src.Power.Scheme != "" || src.Power.DisplayTimeout != 0 || src.Power.SleepTimeout != 0 {
+		dst.Power = src.Power
 	}
 	return nil
 }

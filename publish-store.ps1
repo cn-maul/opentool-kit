@@ -19,7 +19,16 @@ param(
     [switch]$SkipUpload,
 
     # Skip Go builds (reuse existing executables under build\plugins).
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+
+    # Publisher identity and stable Ed25519 key used for catalog/package signatures.
+    [string]$Publisher = "opentool-kit",
+    [string]$KeyPath = ".publisher/ed25519.key",
+
+    # Optional exact source/base override. Defaults to local paths for -SkipUpload
+    # and to the Gitee raw URL when uploading.
+    [string]$CatalogSource = "",
+    [string]$PackageBase = ""
 )
 
 Set-StrictMode -Version Latest
@@ -170,7 +179,37 @@ $catalog = [ordered]@{
 $catalogPath = Join-Path $outDir "catalog.json"
 $catalog | ConvertTo-Json -Depth 100 |
     Set-Content -LiteralPath $catalogPath -Encoding utf8NoBOM
-Write-Host "`nLocal store generated: $outDir" -ForegroundColor Green
+
+$signCatalogSource = $CatalogSource
+$signPackageBase = $PackageBase
+if (-not $signCatalogSource) {
+    if ($SkipUpload) {
+        $signCatalogSource = (Resolve-Path -LiteralPath $catalogPath).Path
+    } else {
+        $signCatalogSource = "https://gitee.com/$GiteeRepo/raw/$Branch/catalog.json"
+    }
+}
+if (-not $signPackageBase) {
+    if ($SkipUpload) {
+        $signPackageBase = (Resolve-Path -LiteralPath $outDir).Path
+    } else {
+        $signPackageBase = "https://gitee.com/$GiteeRepo/raw/$Branch"
+    }
+}
+$resolvedKeyPath = if ([IO.Path]::IsPathRooted($KeyPath)) { $KeyPath } else { Join-Path $root $KeyPath }
+$signJson = & go -C $root run ./cmd/store-sign `
+    -publisher $Publisher `
+    -key $resolvedKeyPath `
+    -catalog $catalogPath `
+    -catalog-source $signCatalogSource `
+    -package-base $signPackageBase
+if ($LASTEXITCODE -ne 0) {
+    throw "Store signing failed with exit code $LASTEXITCODE."
+}
+$signInfo = ($signJson -join "`n") | ConvertFrom-Json
+Write-Host "  signed by $($signInfo.publisher)" -ForegroundColor DarkGray
+Write-Host "  fingerprint $($signInfo.fingerprint)" -ForegroundColor DarkGray
+Write-Host "`nLocal signed store generated: $outDir" -ForegroundColor Green
 
 if ($SkipUpload) {
     Write-Host "Upload skipped (-SkipUpload)." -ForegroundColor Yellow
@@ -241,13 +280,19 @@ function Publish-GiteeFile {
 Write-Host "`nPublishing to gitee.com/$GiteeRepo ($Branch)" -ForegroundColor Cyan
 Publish-GiteeFile -Repo $GiteeRepo -Token $GiteeToken -Branch $Branch `
     -Path "catalog.json" -LocalFile $catalogPath -Message "publish catalog"
+Publish-GiteeFile -Repo $GiteeRepo -Token $GiteeToken -Branch $Branch `
+    -Path "catalog.json.sig" -LocalFile ($catalogPath + ".sig") -Message "publish catalog signature"
 foreach ($plugin in $pluginList) {
     $executable = $plugin.output + $extension
     $description = (& (Join-Path $pluginRoot $executable) describe) | ConvertFrom-Json
     $packageName = "$($plugin.output)-$($description.version).zip"
+    $packagePath = Join-Path $packagesDir $packageName
     Publish-GiteeFile -Repo $GiteeRepo -Token $GiteeToken -Branch $Branch `
-        -Path "packages/$packageName" -LocalFile (Join-Path $packagesDir $packageName) `
+        -Path "packages/$packageName" -LocalFile $packagePath `
         -Message "publish $packageName"
+    Publish-GiteeFile -Repo $GiteeRepo -Token $GiteeToken -Branch $Branch `
+        -Path "packages/$packageName.sig" -LocalFile ($packagePath + ".sig") `
+        -Message "publish $packageName signature"
 }
 
 Write-Host "`nPublished. Store URL:" -ForegroundColor Green

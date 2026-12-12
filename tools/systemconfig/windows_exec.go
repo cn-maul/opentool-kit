@@ -6,23 +6,22 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"unicode/utf16"
 )
 
 // runPowerShell uses the inbox Windows PowerShell 5.1 so the tool does not
 // depend on PowerShell 7 being installed on the user's computer.
 func runPowerShell(ctx context.Context, script string) ([]byte, error) {
-	cmd, err := powerShellCommand(ctx, script)
+	cmd, cleanup, err := powerShellCommand(ctx, script)
 	if err != nil {
 		return nil, err
 	}
+	defer cleanup()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -43,10 +42,11 @@ func runPowerShell(ctx context.Context, script string) ([]byte, error) {
 // inventory script emits fixed markers, so sections become visible while the
 // remaining probes are still running.
 func runPowerShellLines(ctx context.Context, script string, handle func(string) error) error {
-	cmd, err := powerShellCommand(ctx, script)
+	cmd, cleanup, err := powerShellCommand(ctx, script)
 	if err != nil {
 		return err
 	}
+	defer cleanup()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("打开 PowerShell 输出失败：%w", err)
@@ -84,7 +84,12 @@ func runPowerShellLines(ctx context.Context, script string, handle func(string) 
 	return nil
 }
 
-func powerShellCommand(ctx context.Context, script string) (*exec.Cmd, error) {
+// powerShellCommand prepares a Windows PowerShell 5.1 invocation.
+//
+// The inventory script is long, so it is written to a temporary file instead
+// of being passed as an encoded command: the Windows command line limit is
+// far below the size of the encoded script.
+func powerShellCommand(ctx context.Context, script string) (*exec.Cmd, func(), error) {
 	executable := filepath.Join(
 		os.Getenv("SystemRoot"),
 		"System32",
@@ -95,16 +100,21 @@ func powerShellCommand(ctx context.Context, script string) (*exec.Cmd, error) {
 	if _, err := os.Stat(executable); err != nil {
 		found, lookupErr := exec.LookPath("powershell.exe")
 		if lookupErr != nil {
-			return nil, errors.New("未找到 Windows PowerShell 5.1")
+			return nil, func() {}, errors.New("未找到 Windows PowerShell 5.1")
 		}
 		executable = found
 	}
-	// Force UTF-8 stdout before converting the result to JSON. The script is
-	// passed as UTF-16LE so Chinese text is independent of the console code page.
+	// Force UTF-8 stdout before converting the result to JSON. The script
+	// file carries a byte order mark so PowerShell 5.1 reads Chinese text
+	// as UTF-8 instead of the system code page.
 	script = "$OutputEncoding = New-Object System.Text.UTF8Encoding $false\n" +
 		"[Console]::OutputEncoding = $OutputEncoding\n" +
 		script
-	encoded := base64.StdEncoding.EncodeToString(utf16LE(script))
+	path, err := writeScriptFile(script)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	cleanup := func() { _ = os.Remove(path) }
 	cmd := exec.CommandContext(
 		ctx,
 		executable,
@@ -113,18 +123,30 @@ func powerShellCommand(ctx context.Context, script string) (*exec.Cmd, error) {
 		"-NonInteractive",
 		"-ExecutionPolicy",
 		"Bypass",
-		"-EncodedCommand",
-		encoded,
+		"-File",
+		path,
 	)
 	cmd.Env = append(os.Environ(), "NO_COLOR=1")
-	return cmd, nil
+	return cmd, cleanup, nil
 }
 
-func utf16LE(value string) []byte {
-	units := utf16.Encode([]rune(value))
-	out := make([]byte, 0, len(units)*2)
-	for _, unit := range units {
-		out = append(out, byte(unit), byte(unit>>8))
+// writeScriptFile stores the script in the temporary directory of the
+// current user and marks it as UTF-8 for Windows PowerShell 5.1.
+func writeScriptFile(script string) (string, error) {
+	dir := os.TempDir()
+	file, err := os.CreateTemp(dir, "opentools-*.ps1")
+	if err != nil {
+		return "", fmt.Errorf("创建临时脚本失败：%w", err)
 	}
-	return out
+	defer file.Close()
+	header := []byte{0xEF, 0xBB, 0xBF}
+	if _, err := file.Write(header); err != nil {
+		return "", fmt.Errorf("写入临时脚本失败：%w", err)
+	}
+	// The Go string already holds UTF-8 text; the BOM tells PowerShell
+	// 5.1 to read the file as UTF-8 instead of the system code page.
+	if _, err := file.Write([]byte(script)); err != nil {
+		return "", fmt.Errorf("写入临时脚本失败：%w", err)
+	}
+	return file.Name(), nil
 }

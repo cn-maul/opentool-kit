@@ -17,24 +17,6 @@
       "output": "system-inventory",
       "author": "opentool-kit",
       "homepage": "https://github.com/cn-maul/opentool-kit"
-    },
-    {
-      "name": "printercheck",
-      "output": "printer-check",
-      "author": "opentool-kit",
-      "homepage": "https://github.com/cn-maul/opentool-kit"
-    },
-    {
-      "name": "crashdiag",
-      "output": "crash-diagnostics",
-      "author": "opentool-kit",
-      "homepage": "https://github.com/cn-maul/opentool-kit"
-    },
-    {
-      "name": "govdoc",
-      "output": "govdoc-format",
-      "author": "GovDoc",
-      "homepage": "https://github.com/cn-maul/GovDoc"
     }
   ]
 }

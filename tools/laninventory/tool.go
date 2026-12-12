@@ -16,10 +16,26 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cn-maul/OpenTools/pkg/tool"
+	"github.com/cn-maul/OpenTools/sdk/tool"
 )
 
-const version = "1.3.0"
+const version = "1.5.0"
+
+// maxConcurrentDials caps the TCP probes in flight at once. Every host probes
+// every port, so without a cap a /20 scan would open thousands of sockets at
+// the same time and stall the machine.
+const maxConcurrentDials = 256
+
+// dialSlots is shared by the whole run, so the cap holds no matter how many
+// hosts are being scanned in parallel.
+var dialSlots = make(chan struct{}, maxConcurrentDials)
+
+// thoroughPorts is the fixed probe list: the tool always scans thoroughly so
+// the result is comparable between runs.
+var thoroughPorts = []int{
+	445, 139, 135, 80, 443, 22, 3389, 9100, 631, 62078,
+	21, 23, 53, 88, 110, 143, 389, 636, 8080, 8443, 8000, 548, 5000, 5001,
+}
 
 // Tool scans an IPv4 subnet and reports online and unused host addresses.
 type Tool struct{}
@@ -32,34 +48,26 @@ func (Tool) Definition() tool.Definition {
 	return tool.Definition{
 		ID:          "network.lan-addresses",
 		Name:        "局域网可用 IP",
-		Summary:     "识别当前局域网，扫描在线主机和空闲 IPv4 地址。",
-		Description: "自动选择正在联网的物理网卡与私有 IPv4 网段，也可手动输入 CIDR。扫描使用 ARP 邻居表和并发 TCP 探测，只读、不修改网络配置；输出地址分布网格与在线设备明细。",
+		Summary:     "扫描局域网在线主机与空闲地址。",
+		Description: "自动识别网段，扫描中逐个点亮在线地址。只读，不修改网络配置。",
 		Category:    "网络工具",
 		Icon:        "svg:M4.5 14.5h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1Z|M16.5 14.5h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1Z|M10.5 4.5h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1Z|M12 9.5v2.7m-6.5 2.3v-2.3h13v2.3",
 		Keywords:    []string{"局域网", "LAN", "IP", "网段", "在线主机", "空闲地址", "ARP", "扫描"},
 		Version:     version,
-		Effects:     []tool.Effect{tool.EffectReadFiles, tool.EffectNetwork},
 		Input: tool.Object(map[string]*tool.Schema{
-			"network": tool.String("扫描范围", "留空时自动识别当前联网的主网卡与网段；也可填写 192.168.1.0/24。").
-				WithWidget("", "例如 192.168.1.0/24，留空自动识别"),
-			"mode": tool.Select("扫描模式", "快速扫描常见端口；彻底扫描更多 TCP 端口，耗时更长。", "quick", "thorough").
-				WithEnumLabels(map[string]string{
-					"quick":    "快速扫描",
-					"thorough": "彻底扫描",
-				}).
-				WithDefault("quick"),
-			"timeout": tool.Number("单机超时", "每个地址的探测超时时间，单位毫秒。").
+			"network": tool.String("网段", "留空自动识别当前网卡。").
+				WithWidget("", "192.168.1.0/24"),
+			"timeout": tool.Number("超时", "单位毫秒。").
 				WithDefault(350).
 				WithMin(100).
 				WithMax(2000).
-				WithVisibleWhen("mode", "quick", "thorough"),
+				WithAdvanced(),
 		}),
 	}
 }
 
 type params struct {
 	Network string  `json:"network"`
-	Mode    string  `json:"mode"`
 	Timeout float64 `json:"timeout"`
 }
 
@@ -94,17 +102,11 @@ func (Tool) Run(ctx context.Context, input tool.Input, env tool.Environment, rep
 	if p.Timeout == 0 {
 		p.Timeout = 350
 	}
-	if p.Mode == "" {
-		p.Mode = "quick"
-	}
 
-	report.Section(tool.Section{ID: "map", Title: "地址分布", State: tool.SectionPending})
-	report.Section(tool.Section{ID: "map", Title: "地址分布", State: tool.SectionRunning})
 	target, err := selectTarget(ctx, strings.TrimSpace(p.Network))
 	if err != nil {
 		return tool.Result{}, err
 	}
-	report.Log("info", fmt.Sprintf("扫描网卡 %s，网段 %s", target.Interface, target.CIDR))
 
 	addresses, err := hostAddresses(target)
 	if err != nil {
@@ -114,118 +116,81 @@ func (Tool) Run(ctx context.Context, input tool.Input, env tool.Environment, rep
 		return tool.Result{}, fmt.Errorf("网段 %s 包含 %d 个可用地址，请缩小到 /20 或更小的 IPv4 网段", target.CIDR, len(addresses))
 	}
 
-	report.Log("info", fmt.Sprintf("开始扫描 %d 个地址（%s）", len(addresses), modeLabel(p.Mode)))
+	tracker := newHostTracker(addresses, target.Address)
 	timeout := time.Duration(p.Timeout) * time.Millisecond
-	hosts := scanHosts(ctx, addresses, neighbors(ctx), p.Mode, timeout, report)
+
+	// Publish the empty grid first so the layout is stable from the start,
+	// then keep republishing it while hosts are discovered.
+	for _, section := range tracker.sections(target, nil, false) {
+		report.Section(section)
+	}
+	tracker.markPublished()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(streamInterval(len(addresses)))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			case <-ticker.C:
+				if !tracker.changed() {
+					continue
+				}
+				hosts := tracker.snapshot()
+				for _, section := range tracker.sections(target, hosts, false) {
+					report.Section(section)
+				}
+				tracker.markPublished()
+			}
+		}
+	}()
+
+	hosts := scanHosts(ctx, addresses, neighbors(ctx), timeout, report, tracker.add)
+	close(stop)
+	wg.Wait()
 
 	report.Log("info", fmt.Sprintf("开始识别 %d 台在线设备的类型", len(hosts)))
 	fingerprintHosts(ctx, hosts, timeout)
 
-	sort.Slice(hosts, func(i, j int) bool {
-		left, right := netip.MustParseAddr(hosts[i].Address), netip.MustParseAddr(hosts[j].Address)
-		return left.Less(right)
-	})
-	online := make(map[string]bool, len(hosts))
+	sortHosts(hosts)
+	local := 0
 	for _, host := range hosts {
-		online[host.Address] = true
-	}
-	hostDetail := make(map[string]hostResult, len(hosts))
-	for _, host := range hosts {
-		hostDetail[host.Address] = host
-	}
-	free := make([]string, 0, len(addresses)-len(hosts))
-	for _, address := range addresses {
-		if !online[address.String()] {
-			free = append(free, address.String())
+		if host.Address == strings.TrimSpace(target.Address) {
+			local++
 		}
 	}
-	gridCells := make([]tool.StatusCell, 0, len(addresses))
-	for _, address := range addresses {
-		key := address.String()
-		if key == strings.TrimSpace(target.Address) {
-			gridCells = append(gridCells, tool.StatusCell{Label: key, Tone: tool.ToneNeutral, Category: categoryLocal, Detail: "本机地址"})
-			continue
-		}
-		if host, ok := hostDetail[key]; ok {
-			fp := host.Fingerprint
-			device := fp.OSGuess
-			if device == "" {
-				device = "未知在线设备"
-			}
-			detail := fmt.Sprintf("%s，%s，%s", device, formatRTT(host.RTT), host.Method)
-			if host.MAC != "" {
-				detail += "，MAC " + host.MAC
-			}
-			if fp.Detail != "" {
-				detail += "，" + fp.Detail
-			}
-			gridCells = append(gridCells, tool.StatusCell{Label: key, Tone: tool.ToneSuccess, Category: fp.Category, Detail: detail})
-			continue
-		}
-		gridCells = append(gridCells, tool.StatusCell{Label: key, Tone: "", Detail: "空闲地址"})
-	}
-	grid := tool.Block{
-		Kind:  tool.BlockGrid,
-		Title: target.CIDR,
-		Data: map[string]any{
-			"cells": gridCells,
-			"legend": []tool.StatusLegendItem{
-				{Label: "Windows 主机", Category: categoryWindows},
-				{Label: "Apple 设备", Category: categoryApple},
-				{Label: "安卓/手机", Category: categoryPhone},
-				{Label: "打印机", Category: categoryPrinter},
-				{Label: "网络设备", Category: categoryNetwork},
-				{Label: "Linux/NAS", Category: categoryLinux},
-				{Label: "未知在线", Category: categoryUnknown},
-				{Label: "本机地址", Category: categoryLocal},
-				{Label: "空闲地址", Tone: ""},
-			},
-		},
-	}
-	blocks := []tool.Block{grid}
-	if len(hosts) > 0 {
-		blocks = append(blocks, onlineHostsTable(hosts))
-	}
+	online := len(hosts) - local
 	if err := ctx.Err(); err != nil {
 		return tool.Result{}, err
 	}
-	report.Section(tool.Section{
-		ID:     "map",
-		Title:  "地址分布",
-		State:  tool.SectionReady,
-		Blocks: blocks,
-	})
+	sections := tracker.sections(target, hosts, true)
+	for _, section := range sections {
+		report.Section(section)
+	}
+	blocks := make([]tool.Block, 0, 2)
+	for _, section := range sections {
+		blocks = append(blocks, section.Blocks...)
+	}
 	return tool.Result{
-		Summary: fmt.Sprintf("%s：在线 %d，空闲 %d", target.CIDR, len(hosts), len(free)),
+		Summary: fmt.Sprintf("%s 在线 %d · 本机 %d · 无响应 %d", target.CIDR, online, local, len(addresses)-online-local),
 		Blocks:  blocks,
 	}, nil
 }
 
-// onlineHostsTable renders the readable companion to the address grid: one
-// row per online device with fingerprint, latency and open ports.
-func onlineHostsTable(hosts []hostResult) tool.Block {
-	rows := make([][]string, 0, len(hosts))
-	for _, host := range hosts {
-		fp := host.Fingerprint
-		device := fp.OSGuess
-		if device == "" {
-			device = "未知在线设备"
-		}
-		rows = append(rows, []string{
-			host.Address,
-			device,
-			firstNonEmpty(fp.Vendor, "—"),
-			formatRTT(host.RTT),
-			host.Method,
-			portsLabel(host.OpenPorts),
-		})
-	}
-	return tool.Block{
-		Kind:    tool.BlockTable,
-		Title:   fmt.Sprintf("在线设备（%d 台）", len(hosts)),
-		Columns: []string{"地址", "设备", "厂商", "延迟", "探测方式", "开放端口"},
-		Rows:    rows,
-	}
+// sortHosts orders hosts by numeric address so the grid and the table stay
+// in the same order.
+func sortHosts(hosts []hostResult) {
+	sort.Slice(hosts, func(i, j int) bool {
+		left, right := netip.MustParseAddr(hosts[i].Address), netip.MustParseAddr(hosts[j].Address)
+		return left.Less(right)
+	})
 }
 
 func portsLabel(ports []int) string {
@@ -336,14 +301,20 @@ func lastAddr(prefix netip.Prefix) netip.Addr {
 }
 
 func (Tool) scanWorkers(addressCount int) int {
-	return min(96, max(16, addressCount/4))
+	return min(64, max(16, addressCount/8))
 }
 
-func scanHosts(ctx context.Context, addresses []netip.Addr, arp map[string]string, mode string, timeout time.Duration, report tool.Reporter) []hostResult {
-	ports := []int{445, 139, 135, 80, 443, 22, 3389, 9100, 631, 62078}
-	if mode == "thorough" {
-		ports = append(ports, 21, 23, 53, 88, 110, 143, 389, 636, 8080, 8443, 8000, 548, 5000, 5001)
-	}
+// scanHosts probes every address and reports each discovery through
+// onFound, so the result view can update while the scan is still running.
+func scanHosts(
+	ctx context.Context,
+	addresses []netip.Addr,
+	arp map[string]string,
+	timeout time.Duration,
+	report tool.Reporter,
+	onFound func(hostResult),
+) []hostResult {
+	ports := thoroughPorts
 	workers := Tool{}.scanWorkers(len(addresses))
 	queue := make(chan netip.Addr)
 	results := make(chan hostResult)
@@ -368,12 +339,14 @@ func scanHosts(ctx context.Context, addresses []netip.Addr, arp map[string]strin
 						host = probed
 					}
 					results <- host
+					onFound(host)
 					done.Add(1)
 					report.Progress(done.Load(), total.Load())
 					continue
 				}
 				if host, ok := probeHost(ctx, address, ports, timeout); ok {
 					results <- host
+					onFound(host)
 				}
 				done.Add(1)
 				report.Progress(done.Load(), total.Load())
@@ -413,6 +386,14 @@ func probeHost(ctx context.Context, address netip.Addr, ports []int, timeout tim
 		wg.Add(1)
 		go func(port int) {
 			defer wg.Done()
+			// One global budget keeps a large subnet from opening thousands of
+			// sockets at once; a canceled run stops waiting for a slot.
+			select {
+			case dialSlots <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-dialSlots }()
 			start := time.Now()
 			dialer := net.Dialer{Timeout: timeout}
 			conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(address.String(), fmt.Sprint(port)))
@@ -454,13 +435,6 @@ func formatRTT(value time.Duration) string {
 		return "未测量"
 	}
 	return fmt.Sprintf("%.0f ms", float64(value.Microseconds())/1000)
-}
-
-func modeLabel(mode string) string {
-	if mode == "thorough" {
-		return "彻底扫描"
-	}
-	return "快速扫描"
 }
 
 func first(values []string) string {

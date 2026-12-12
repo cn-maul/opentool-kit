@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -16,10 +17,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cn-maul/OpenTools/pkg/tool"
+	"github.com/cn-maul/OpenTools/sdk/tool"
 )
 
-const version = "1.3.1"
+const version = "1.5.1"
 
 // Tool detects the primary adapter, backs up its network settings and
 // benchmarks DNS providers.
@@ -33,24 +34,29 @@ func New() Tool { return Tool{} }
 // three rounds already separate usable servers from dead ones.
 const defaultRounds = 3
 
+// sectionBenchmark is the streamed result section of the benchmark.
+const sectionBenchmark = "benchmark"
+
+// sectionOverview is the streamed headline section of the benchmark.
+const sectionOverview = "overview"
+
 // Definition implements tool.Tool.
 func (Tool) Definition() tool.Definition {
 	return tool.Definition{
 		ID:          "network.dns-switcher",
 		Name:        "DNS 测速",
-		Summary:     "测速常用国内 DNS，结果按延迟排序，一行一个切换按钮。",
-		Description: "自动识别主网卡并备份其配置，对每个 DNS 服务并发发送解析查询。测速结果按成功率与中位延迟排序，可用的服务行内提供一键切换按钮；切换前自动备份，只改 DNS，不动 IP 与网关。",
+		Summary:     "国内 DNS 测速，按延迟排序，可一键切换。",
+		Description: "自动识别主网卡，测速前不修改任何配置；切换时自动备份，只改 DNS。",
 		Category:    "网络工具",
 		Icon:        "svg:M14.2 5a2.2 2.2 0 1 0-4.4 0 2.2 2.2 0 1 0 4.4 0|M7.2 18a2.2 2.2 0 1 0-4.4 0 2.2 2.2 0 1 0 4.4 0|M21.2 18a2.2 2.2 0 1 0-4.4 0 2.2 2.2 0 1 0 4.4 0|M12 7.2v3.4m0 0-5.3 5.2m5.3-5.2 5.3 5.2",
 		Keywords:    []string{"DNS", "测速", "切换", "网卡", "延迟", "解析"},
 		Version:     version,
-		Effects: []tool.Effect{
-			tool.EffectReadFiles,
-			tool.EffectWriteFiles,
-			tool.EffectNetwork,
-			tool.EffectSystemSettings,
-		},
-		Input: tool.Object(map[string]*tool.Schema{}),
+		Input: tool.Object(map[string]*tool.Schema{
+			// provider is set by the row action of the benchmark table. It stays
+			// out of the visible form but must be part of the schema, or the
+			// host rejects the follow-up run as an unknown field.
+			"provider": tool.String("", "").WithWidget("hidden", ""),
+		}),
 	}
 }
 
@@ -181,6 +187,18 @@ func (Tool) Run(ctx context.Context, input tool.Input, env tool.Environment, rep
 	return benchmarkResult(ctx, item, defaultRounds, report)
 }
 
+// utf8BOM is the byte order mark Windows PowerShell 5.1 writes when a script
+// saves a file with -Encoding UTF8. encoding/json rejects it.
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+// decodeJSON parses JSON that may carry a UTF-8 byte order mark, so a result
+// written by Windows PowerShell reads the same as one written by Go.
+func decodeJSON(data []byte, dst any) error {
+	data = bytes.TrimSpace(data)
+	data = bytes.TrimPrefix(data, utf8BOM)
+	return json.Unmarshal(bytes.TrimSpace(data), dst)
+}
+
 func itemIPv4(item adapter) []string {
 	out := make([]string, 0, len(item.IPv4))
 	for _, ip := range item.IPv4 {
@@ -262,6 +280,11 @@ func benchmarkResult(ctx context.Context, item adapter, rounds int, report tool.
 	}
 	results := make([]probeResult, 0, len(providers))
 	var done int64
+	// Publish the empty layout first so the sections stay in place, then
+	// replace them with the sorted data after every provider finishes.
+	for _, section := range benchmarkSections(nil, item, false) {
+		report.Section(section)
+	}
 	for _, p := range providers {
 		if err := ctx.Err(); err != nil {
 			return tool.Result{}, err
@@ -271,8 +294,216 @@ func benchmarkResult(ctx context.Context, item adapter, rounds int, report tool.
 			report.Progress(done, total)
 		})
 		results = append(results, result)
-		report.Log("info", fmt.Sprintf("%s：%d/%d 次成功", p.Name, result.Successes, result.Attempts))
+		sortResults(results)
+		for _, section := range benchmarkSections(results, item, false) {
+			report.Section(section)
+		}
 	}
+	sortResults(results)
+	best := "无可用 DNS"
+	if len(results) > 0 && results[0].Successes > 0 {
+		best = fmt.Sprintf("最快 %s（%.1f ms）", results[0].Provider.Name, results[0].MedianMS)
+	}
+	// Close the streamed sections so the result view stops showing a running
+	// state for a finished benchmark.
+	sections := benchmarkSections(results, item, true)
+	for _, section := range sections {
+		report.Section(section)
+	}
+	blocks := make([]tool.Block, 0, 4)
+	for _, section := range sections {
+		blocks = append(blocks, section.Blocks...)
+	}
+	return tool.Result{
+		Summary: fmt.Sprintf("%s · %s 当前 DNS %s", best, item.Name, strings.Join(item.DNS, " / ")),
+		Blocks:  blocks,
+	}, nil
+}
+
+// benchmarkSections builds the two result sections: the headline overview and
+// the switchable provider table. Both are published while the benchmark runs,
+// so the numbers fill in instead of appearing at the very end.
+func benchmarkSections(results []probeResult, item adapter, ready bool) []tool.Section {
+	state := tool.SectionRunning
+	if ready {
+		state = tool.SectionReady
+	}
+	overview := make([]tool.Block, 0, 3)
+	if len(results) == 0 {
+		overview = append(overview, tool.Block{
+			Kind: tool.BlockNotice,
+			Tone: tool.ToneNeutral,
+			Text: "正在测速…",
+		})
+	} else {
+		overview = append(overview, tool.Block{
+			Kind:    tool.BlockFacts,
+			Variant: "tiles",
+			Data:    map[string]any{"items": benchmarkTiles(results, item)},
+		})
+		if meters := latencyMeters(results); len(meters) > 0 {
+			overview = append(overview, tool.Block{
+				Kind:  tool.BlockMeter,
+				Title: "延迟对比",
+				Data:  map[string]any{"items": meters},
+			})
+		}
+		if note := benchmarkNote(results, item, ready); note != "" {
+			overview = append(overview, tool.Block{
+				Kind: tool.BlockNotice,
+				Tone: tool.ToneWarning,
+				Text: note,
+			})
+		}
+	}
+	return []tool.Section{
+		{ID: sectionOverview, Title: "测速概览", State: state, Blocks: overview},
+		{ID: sectionBenchmark, Title: "切换 DNS", State: state, Blocks: []tool.Block{benchmarkTable(results, item)}},
+	}
+}
+
+// benchmarkTiles renders the headline numbers of a finished or partial
+// benchmark as cards.
+func benchmarkTiles(results []probeResult, item adapter) []tool.Fact {
+	best, ok := bestResult(results)
+	tiles := make([]tool.Fact, 0, 4)
+	if ok {
+		tiles = append(tiles,
+			tool.Fact{
+				Label:  "最快 DNS",
+				Value:  best.Provider.Name,
+				Detail: strings.Join(best.Provider.Servers, " / "),
+			},
+			tool.Fact{
+				Label:  "中位延迟",
+				Value:  fmt.Sprintf("%.1f ms", best.MedianMS),
+				Detail: fmt.Sprintf("抖动 %.1f ms", best.JitterMS),
+				Tone:   latencyTone(best.MedianMS),
+			},
+		)
+	} else {
+		tiles = append(tiles, tool.Fact{Label: "最快 DNS", Value: "暂无", Detail: "还没有可用的 DNS"})
+	}
+	usable := 0
+	for _, result := range results {
+		if result.Successes > 0 {
+			usable++
+		}
+	}
+	tiles = append(tiles, tool.Fact{
+		Label:  "可用服务",
+		Value:  fmt.Sprintf("%d / %d", usable, len(results)),
+		Detail: "可切换的 DNS",
+	})
+	current := strings.Join(item.DNS, " / ")
+	if strings.TrimSpace(current) == "" {
+		current = "自动获取"
+	}
+	tiles = append(tiles, tool.Fact{
+		Label:  "当前 DNS",
+		Value:  current,
+		Detail: item.Name,
+	})
+	return tiles
+}
+
+// latencyMeters renders one bar per provider, scaled against the slowest
+// usable server so the fastest one is the shortest bar.
+func latencyMeters(results []probeResult) []tool.MeterItem {
+	worst := 0.0
+	for _, result := range results {
+		if result.Successes > 0 && result.MedianMS > worst {
+			worst = result.MedianMS
+		}
+	}
+	if worst <= 0 {
+		return nil
+	}
+	items := make([]tool.MeterItem, 0, len(results))
+	for _, result := range results {
+		if result.Successes == 0 {
+			items = append(items, tool.MeterItem{
+				Label:  result.Provider.Name,
+				Value:  0,
+				Max:    worst,
+				Unit:   "ms",
+				Detail: "无响应",
+				Tone:   tool.ToneNeutral,
+			})
+			continue
+		}
+		items = append(items, tool.MeterItem{
+			Label:  result.Provider.Name,
+			Value:  math.Round(result.MedianMS*10) / 10,
+			Max:    worst,
+			Unit:   "ms",
+			Detail: fmt.Sprintf("抖动 %.1f ms · 成功 %d/%d", result.JitterMS, result.Successes, result.Attempts),
+			Tone:   latencyTone(result.MedianMS),
+		})
+	}
+	return items
+}
+
+// benchmarkNote warns when the adapter does not already use the fastest
+// server, which is the one thing the table cannot say by itself.
+func benchmarkNote(results []probeResult, item adapter, ready bool) string {
+	if !ready {
+		return ""
+	}
+	best, ok := bestResult(results)
+	if !ok {
+		return "所有 DNS 都无响应，请检查网络连接后重试。"
+	}
+	if len(item.DNS) == 0 || sameServers(item.DNS, best.Provider.Servers) {
+		return ""
+	}
+	return fmt.Sprintf("当前 DNS（%s）不是本次最快，可在下方表格点击「切换」改用 %s。",
+		strings.Join(item.DNS, " / "), best.Provider.Name)
+}
+
+// bestResult returns the fastest usable provider of a sorted result list.
+func bestResult(results []probeResult) (probeResult, bool) {
+	for _, result := range results {
+		if result.Successes > 0 {
+			return result, true
+		}
+	}
+	return probeResult{}, false
+}
+
+// sameServers compares two server lists regardless of order.
+func sameServers(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	set := make(map[string]bool, len(left))
+	for _, value := range left {
+		set[strings.TrimSpace(value)] = true
+	}
+	for _, value := range right {
+		if !set[strings.TrimSpace(value)] {
+			return false
+		}
+	}
+	return true
+}
+
+// latencyTone colours a latency by how it feels: instant, usable or slow.
+func latencyTone(medianMS float64) tool.Tone {
+	switch {
+	case medianMS <= 0:
+		return tool.ToneNeutral
+	case medianMS < 50:
+		return tool.ToneSuccess
+	case medianMS < 120:
+		return tool.ToneWarning
+	default:
+		return tool.ToneDanger
+	}
+}
+
+// sortResults orders providers by success rate first, then by latency.
+func sortResults(results []probeResult) {
 	sort.SliceStable(results, func(i, j int) bool {
 		left, right := results[i], results[j]
 		if left.Successes != right.Successes {
@@ -286,9 +517,18 @@ func benchmarkResult(ctx context.Context, item adapter, rounds int, report tool.
 		}
 		return left.JitterMS < right.JitterMS
 	})
+}
+
+// benchmarkTable renders the provider table. Each usable row carries a
+// switch button, so the user never has to read the instruction text.
+func benchmarkTable(results []probeResult, item ...adapter) tool.Block {
 	rows := make([][]string, 0, len(results))
 	rowActions := make([][]tool.RowAction, 0, len(results))
-	for i, result := range results {
+	var current adapter
+	if len(item) > 0 {
+		current = item[0]
+	}
+	for _, result := range results {
 		median, jitter := "-", "-"
 		if result.Successes > 0 {
 			median = fmt.Sprintf("%.1f", result.MedianMS)
@@ -301,44 +541,33 @@ func benchmarkResult(ctx context.Context, item adapter, rounds int, report tool.
 			jitter,
 			fmt.Sprintf("%d/%d", result.Successes, result.Attempts),
 		})
-		if result.Successes > 0 {
-			rowActions = append(rowActions, []tool.RowAction{{
-				Label: "切换",
-				Tone:  actionTone(i),
-				Confirm: fmt.Sprintf(
-					"将网卡「%s」（接口 %d）的 DNS 改为 %s（%s）。切换前会自动备份当前配置，IP 与网关保持不变。",
-					item.Name, item.InterfaceIndex, result.Provider.Name, strings.Join(result.Provider.Servers, " / "),
-				),
-				Input: map[string]any{"provider": result.Provider.Key},
-			}})
-		} else {
+		if result.Successes == 0 {
 			rowActions = append(rowActions, nil)
+			continue
 		}
+		confirm := fmt.Sprintf(
+			"将网卡「%s」（接口 %d）的 DNS 改为 %s（%s）。切换前会自动备份当前配置，IP 与网关保持不变。",
+			current.Name, current.InterfaceIndex, result.Provider.Name, strings.Join(result.Provider.Servers, " / "),
+		)
+		if current.Name == "" {
+			confirm = fmt.Sprintf(
+				"将 DNS 改为 %s（%s）。切换前会自动备份当前配置，IP 与网关保持不变。",
+				result.Provider.Name, strings.Join(result.Provider.Servers, " / "),
+			)
+		}
+		rowActions = append(rowActions, []tool.RowAction{{
+			Label:   "切换",
+			Confirm: confirm,
+			Input:   map[string]any{"provider": result.Provider.Key},
+		}})
 	}
-	best := "没有可用的 DNS 服务"
-	if len(results) > 0 && results[0].Successes > 0 {
-		best = fmt.Sprintf("最快 %s（中位 %.1f ms，抖动 %.1f ms）", results[0].Provider.Name, results[0].MedianMS, results[0].JitterMS)
+	return tool.Block{
+		Kind:         tool.BlockTable,
+		Columns:      []string{"DNS 服务", "地址", "中位 ms", "抖动 ms", "成功"},
+		ColumnWidths: []string{"170px", "240px", "100px", "90px", "80px"},
+		Rows:         rows,
+		RowActions:   rowActions,
 	}
-	return tool.Result{
-		Summary: fmt.Sprintf("DNS 测速完成：%s；网卡 %s（接口 %d）当前 DNS %s", best, item.Name, item.InterfaceIndex, strings.Join(item.DNS, " / ")),
-		Blocks: []tool.Block{
-			{
-				Kind:         tool.BlockTable,
-				Title:        "测速结果（按延迟排序）",
-				Columns:      []string{"DNS 服务", "地址", "中位延迟 ms", "抖动 ms", "成功"},
-				ColumnWidths: []string{"22%", "30%", "14%", "14%", "12%"},
-				Rows:         rows,
-				RowActions:   rowActions,
-			},
-		},
-	}, nil
-}
-
-func actionTone(index int) tool.Tone {
-	if index == 0 {
-		return tool.ToneSuccess
-	}
-	return tool.ToneNeutral
 }
 
 func applyResult(ctx context.Context, state snapshot, key string, env tool.Environment, report tool.Reporter) (tool.Result, error) {
@@ -366,6 +595,10 @@ func applyResult(ctx context.Context, state snapshot, key string, env tool.Envir
 	if _, err := persistBackup(env, backupName, data); err != nil {
 		return tool.Result{}, fmt.Errorf("写入切换前备份失败：%w", err)
 	}
+	artifactPath := filepath.Join(env.WorkDir, backupName)
+	if err := os.WriteFile(artifactPath, data, 0o600); err != nil {
+		return tool.Result{}, fmt.Errorf("导出切换前备份失败：%w", err)
+	}
 	report.Log("info", "切换前配置已备份")
 	if err := ctx.Err(); err != nil {
 		return tool.Result{}, err
@@ -382,23 +615,27 @@ func applyResult(ctx context.Context, state snapshot, key string, env tool.Envir
 		return tool.Result{}, err
 	}
 	return tool.Result{
-		Summary: fmt.Sprintf("已将 %s 的 DNS 切换为 %s", item.Name, p.Name),
+		Summary: fmt.Sprintf("%s DNS 已切换为 %s", item.Name, p.Name),
 		Blocks: []tool.Block{
-			{Kind: tool.BlockNotice, Tone: tool.ToneSuccess, Title: "切换完成", Text: fmt.Sprintf("DNS：%s\nIP 与网关未修改；切换前备份已保存在产物中。", strings.Join(updated.DNS, " / "))},
-			{Kind: tool.BlockTable, Title: "当前配置", Columns: []string{"项目", "值"}, Rows: [][]string{
-				{"网卡", updated.Name},
-				{"IPv4", strings.Join(itemIPv4(updated), " / ")},
-				{"网关", strings.Join(updated.Gateways, ", ")},
-				{"DNS", strings.Join(updated.DNS, ", ")},
-			}},
+			{Kind: tool.BlockNotice, Tone: tool.ToneSuccess, Text: fmt.Sprintf("DNS 已切换为 %s（%s）", p.Name, strings.Join(updated.DNS, " / "))},
+			{Kind: tool.BlockFacts, Variant: "tiles", Data: map[string]any{"items": []tool.Fact{
+				{Label: "网卡", Value: updated.Name, Detail: updated.Description},
+				{Label: "DNS", Value: strings.Join(updated.DNS, " / "), Detail: p.Name, Tone: tool.ToneSuccess},
+				{Label: "IPv4", Value: strings.Join(itemIPv4(updated), " / "), Detail: "保持不变"},
+				{Label: "网关", Value: strings.Join(updated.Gateways, ", "), Detail: "保持不变"},
+			}}},
 		},
 		Actions: []tool.Action{
 			{
 				Label: "重新测速",
-				Tone:  tool.ToneSuccess,
 				Input: map[string]any{},
 			},
 		},
+		Artifacts: []tool.Artifact{{
+			Name: backupName,
+			Path: artifactPath,
+			MIME: "application/json",
+		}},
 	}, nil
 }
 
@@ -520,7 +757,7 @@ if ($primary) { $reason += " 当前主网卡路由优先级为 $($primary.routeP
 		return snapshot{}, err
 	}
 	var state snapshot
-	if err := json.Unmarshal(bytes.TrimSpace(output), &state); err != nil {
+	if err := decodeJSON(output, &state); err != nil {
 		return snapshot{}, fmt.Errorf("解析网卡信息失败：%w", err)
 	}
 	return state, nil
@@ -547,7 +784,7 @@ if ($null -eq $item) { "{}"; exit 0 }
 		return nil, err
 	}
 	var out registryBackup
-	if err := json.Unmarshal(bytes.TrimSpace(output), &out); err != nil {
+	if err := decodeJSON(output, &out); err != nil {
 		return nil, fmt.Errorf("解析 DNS 注册表配置失败：%w", err)
 	}
 	if out.NameServer == "" && out.DhcpNameServer == "" {

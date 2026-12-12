@@ -8,7 +8,7 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/cn-maul/OpenTools/pkg/tool"
+	"github.com/cn-maul/OpenTools/sdk/tool"
 )
 
 func collect(ctx context.Context, _ tool.Reporter) (snapshot, error) {
